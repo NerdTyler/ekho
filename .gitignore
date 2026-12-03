@@ -1,0 +1,7 @@
+node_modules/
+registry.json
+factory.config.json
+config.json
+cache.json
+sent_posts.json
+posts.log

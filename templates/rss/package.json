@@ -1,0 +1,10 @@
+{
+  "name": "rss-to-nostr",
+  "version": "1.0.0",
+  "type": "module",
+  "dependencies": {
+    "nostr-tools": "^2.10.4",
+    "rss-parser": "^3.13.0",
+    "ws": "^8.18.0"
+  }
+}

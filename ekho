@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+# ekho — generate a Nostr mirror bot from a source link.
+#
+#   ekho create <url>   Telegram channel / Twitter(X) profile / YouTube channel
+#   ekho list           every bot in the bots root: source, npub, service state
+#   ekho remove <slug>  remove an ekho-created bot (service + folder + keys)
+#
+# create prints exactly what the caller needs:
+#   CREATED <slug> / NPUB <npub> / LINK https://njump.me/<npub> / MIRRORS <source url>
+# or, when the source is already mirrored:
+#   EXISTS <slug> / NPUB <npub> / LINK https://njump.me/<npub>   (exit 2)
+#
+# Exit codes: 0 ok · 1 create failed (rolled back) · 2 already mirrored ·
+#             3 unsupported link / bad request · 4 host not ready (no node yet)
+set -u
+
+FACTORY_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export FACTORY_HOME
+BOTS_ROOT="${BOTS_ROOT:-$HOME/nostr-bots}"
+export BOTS_ROOT
+UNITS_DIR="${UNITS_DIR:-$HOME/.config/systemd/user}"
+DRY="${FACTORY_DRY_RUN:-0}"
+LIB="$FACTORY_HOME/lib/factory.js"
+
+die() {
+  echo "ekho: $*" >&2
+  exit "${2:-1}"
+}
+
+node_bin() {
+  if command -v node >/dev/null 2>&1; then
+    command -v node
+    return
+  fi
+  if [ -x "$HOME/.local/bin/node" ]; then
+    echo "$HOME/.local/bin/node"
+    return
+  fi
+  local c
+  c=$(ls -d "$HOME"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -1)
+  if [ -n "$c" ]; then
+    echo "$c"
+    return
+  fi
+  for p in /usr/local/bin/node /usr/bin/node /opt/node/bin/node; do
+    [ -x "$p" ] && {
+      echo "$p"
+      return
+    }
+  done
+  echo ""
+}
+NODE="$(node_bin)"
+[ -n "$NODE" ] || die "node is not installed on this host yet" 4
+
+lib() { "$NODE" "$LIB" "$@"; }
+
+cmd_create() {
+  local url="$1"
+  [ -n "$url" ] || die "usage: ekho create <url>" 3
+
+  # 1. Classify (helper exits 3 with the reason on stderr for bad links)
+  local out
+  out="$(lib classify "$url")" || exit 3
+  local TYPE="" CANONICAL="" ASGIVEN="" SOURCE="" SLUG=""
+  while IFS='=' read -r k v; do
+    case "$k" in
+      TYPE) TYPE="$v" ;;
+      CANONICAL) CANONICAL="$v" ;;
+      ASGIVEN) ASGIVEN="$v" ;;
+      SOURCE) SOURCE="$v" ;;
+      SLUG) SLUG="$v" ;;
+    esac
+  done <<<"$out"
+  [ -n "$TYPE" ] && [ -n "$SLUG" ] || die "classification failed for: $url" 3
+
+  # 2. Duplicate check — never create a twin
+  local dup
+  if dup="$(lib scan-dups "$TYPE" "$CANONICAL")"; then
+    local dslug dnpub
+    dslug="$(sed -n 's/.*slug=\([^ ]*\).*/\1/p' <<<"$dup")"
+    dnpub="$(sed -n 's/.*npub=\([^ ]*\).*/\1/p' <<<"$dup")"
+    echo "EXISTS $dslug"
+    echo "NPUB $dnpub"
+    echo "LINK https://njump.me/$dnpub"
+    exit 2
+  fi
+
+  # 3. Assemble the bot folder from the template
+  local bot_dir="$BOTS_ROOT/$SLUG"
+  [ -e "$bot_dir" ] && die "folder already exists but is not a known mirror: $bot_dir" 1
+  local unit="nostr-bot-$SLUG.service"
+  local unit_file="$UNITS_DIR/$unit"
+  rollback() {
+    if [ "$DRY" != "1" ]; then
+      systemctl --user stop "$unit" >/dev/null 2>&1
+      systemctl --user disable "$unit" >/dev/null 2>&1
+      rm -f "$unit_file"
+      systemctl --user daemon-reload >/dev/null 2>&1
+    else
+      rm -f "$unit_file"
+    fi
+    rm -rf "$bot_dir"
+  }
+
+  local tmpl entry
+  if [ "$TYPE" = "telegram" ]; then
+    tmpl="$FACTORY_HOME/templates/telegram"
+    entry="bot.js"
+  else
+    tmpl="$FACTORY_HOME/templates/rss"
+    entry="index.js"
+  fi
+  mkdir -p "$bot_dir" "$UNITS_DIR" || die "cannot create $bot_dir" 1
+  cp "$tmpl/$entry" "$tmpl/package.json" "$tmpl/package-lock.json" "$bot_dir/" || {
+    rollback
+    die "template copy failed" 1
+  }
+  cp -r "$tmpl/node_modules" "$bot_dir/" || {
+    rollback
+    die "template node_modules copy failed" 1
+  }
+
+  # 4. Fresh keypair + config (helper writes config 0600; only npub comes back)
+  local cfg_out npub
+  cfg_out="$(lib create-config "$bot_dir" "$TYPE" "$CANONICAL" "$ASGIVEN")" || {
+    rollback
+    die "keypair/config generation failed" 1
+  }
+  npub="$(sed -n 's/^NPUB=//p' <<<"$cfg_out")"
+  [ -n "$npub" ] || {
+    rollback
+    die "no npub returned by create-config" 1
+  }
+
+  # 5. Seed state so the bot starts from NOW (no history flood)
+  if ! lib seed "$bot_dir" >/dev/null; then
+    rollback
+    die "state seeding failed for $SOURCE — nothing created" 1
+  fi
+
+  # 6. Kind-0 profile from the source's own identity (best effort: a
+  #    profile hiccup warns but never blocks the bot itself)
+  local prof_args=("$bot_dir" "$SOURCE")
+  [ "$DRY" = "1" ] && prof_args+=(--dry)
+  if ! lib profile "${prof_args[@]}" >/dev/null; then
+    echo "ekho: WARNING — kind-0 profile step failed for $SLUG (bot still created; profile can be republished)" >&2
+  fi
+
+  # 7. systemd unit — same shape as the migrated fleet services
+  cat >"$unit_file" <<EOF
+[Unit]
+Description=Nostr mirror bot — $SOURCE
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$bot_dir
+ExecStart=$NODE $entry
+Restart=on-failure
+RestartSec=30
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target
+EOF
+
+  # 8. Start + verify the first poll cycle (skipped in dry runs)
+  if [ "$DRY" != "1" ]; then
+    systemctl --user daemon-reload || {
+      rollback
+      die "daemon-reload failed" 1
+    }
+    systemctl --user enable --now "$unit" >/dev/null 2>&1 || {
+      rollback
+      die "service enable/start failed for $unit" 1
+    }
+    local ok=0 i state journal
+    for i in $(seq 1 10); do
+      sleep 3
+      state="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
+      journal="$(journalctl --user -u "$unit" -n 40 --no-pager 2>/dev/null || true)"
+      if [ "$state" = "active" ] && grep -qE 'Checking (Telegram channel|RSS feeds)' <<<"$journal"; then
+        ok=1
+        break
+      fi
+      [ "$state" = "failed" ] && break
+    done
+    if [ "$ok" != "1" ]; then
+      echo "ekho: first poll cycle did not verify for $unit — rolling back. Journal tail:" >&2
+      journalctl --user -u "$unit" -n 15 --no-pager >&2 2>/dev/null || true
+      rollback
+      exit 1
+    fi
+  fi
+
+  # 9. Registry + report
+  lib registry-add "$SLUG" "$TYPE" "$CANONICAL" "$SOURCE" "$npub" >/dev/null || \
+    echo "ekho: WARNING — registry write failed for $SLUG" >&2
+  echo "CREATED $SLUG"
+  echo "NPUB $npub"
+  echo "LINK https://njump.me/$npub"
+  echo "MIRRORS $SOURCE"
+}
+
+cmd_list() {
+  local rows
+  rows="$(lib list-data)" || die "list-data failed" 1
+  if [ -z "$rows" ]; then
+    echo "no bots found in $BOTS_ROOT"
+    return
+  fi
+  while IFS=$'\t' read -r slug type source npub; do
+    local state
+    state="$(systemctl --user is-active "nostr-bot-$slug.service" 2>/dev/null || true)"
+    [ -n "$state" ] || state="no-unit"
+    printf '%-28s %-9s %-9s %s  https://njump.me/%s\n' "$slug" "$type" "$state" "$source" "$npub"
+  done <<<"$rows"
+}
+
+cmd_remove() {
+  local slug="$1"
+  [ -n "$slug" ] || die "usage: ekho remove <slug>" 3
+  # Only factory-created bots (registry members) may be removed this way.
+  if ! grep -q "\"slug\": \"$slug\"" "$FACTORY_HOME/registry.json" 2>/dev/null; then
+    die "$slug is not a factory-created bot — refusing to remove it" 3
+  fi
+  local unit="nostr-bot-$slug.service"
+  if [ "$DRY" != "1" ]; then
+    systemctl --user stop "$unit" >/dev/null 2>&1
+    systemctl --user disable "$unit" >/dev/null 2>&1
+    rm -f "$UNITS_DIR/$unit"
+    systemctl --user daemon-reload >/dev/null 2>&1
+  else
+    rm -f "$UNITS_DIR/$unit"
+  fi
+  rm -rf "${BOTS_ROOT:?}/$slug"
+  lib registry-remove "$slug" >/dev/null
+  echo "REMOVED $slug"
+}
+
+case "${1:-}" in
+  create) cmd_create "${2:-}" ;;
+  list) cmd_list ;;
+  remove) cmd_remove "${2:-}" ;;
+  classify) lib classify "${2:-}" ;;
+  *)
+    echo "usage: ekho create <url> | list | remove <slug>" >&2
+    exit 64
+    ;;
+esac
